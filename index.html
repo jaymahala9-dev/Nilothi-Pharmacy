@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NILOTHI PHARMACY</title>
+<style>
+body{margin:0;font:15px system-ui,sans-serif;background:#f2f6f6;color:#152628}
+header{background:#0b6e69;color:#fff;padding:12px 16px;display:flex;justify-content:space-between;align-items:center}
+header h1{font-size:19px;margin:0}main{padding:12px;max-width:960px;margin:auto}
+input,button{font:inherit;padding:8px 10px;border:1px solid #b9cccb;border-radius:6px;background:#fff;color:#152628}
+button{cursor:pointer}button.on,.p{background:#0b6e69;color:#fff}
+.r{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+.w{overflow-x:auto;background:#fff}table{border-collapse:collapse;width:100%;margin-bottom:12px}
+td,th{border:1px solid #d5e2e0;padding:7px;text-align:left}td input{width:70px}
+tr.expired{background:#d9d9d9}tr.red{background:#ffc9c4}tr.orange{background:#ffdca8}
+#login{max-width:320px;margin:60px auto;padding:16px;display:grid;gap:10px}
+#msg{position:sticky;bottom:0;background:#152628;color:#fff;padding:10px 16px}#msg:empty{display:none}
+[hidden]{display:none!important}
+@media(max-width:700px){#list thead{display:none}#list table,#list tbody,#list tr,#list td{display:block}#list tr{margin-bottom:10px;border:2px solid #b9cccb}#list td{border:0;padding:4px 8px}#list td:nth-child(1){font-weight:700}#list td:nth-child(2)::before{content:"Batch: "}#list td:nth-child(3)::before{content:"Expiry: "}#list td:nth-child(3) br{display:none}#list td:nth-child(3) small{margin-left:8px}#list td:nth-child(4)::before{content:"Total Qty: "}#list td input{margin:2px 0}}
+</style></head><body>
+<header><h1>NILOTHI PHARMACY</h1><button id="out" hidden>Logout</button></header>
+<form id="login">
+<label for="uid">Pharmacy Officer ID</label><input id="uid" autocomplete="username" required>
+<label for="pw">Password</label><input id="pw" type="password" autocomplete="current-password" required>
+<button class="p">Login</button></form>
+<main id="app" hidden><nav class="r" id="tabs"></nav><div id="view"></div></main>
+<div id="msg" role="status"></div>
+
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
+<script>
+/* ===== PASTE YOUR FIREBASE CONFIG HERE (replace this block) ===== */
+const firebaseConfig = {
+  apiKey: "PASTE_HERE",
+  authDomain: "PASTE_HERE",
+  projectId: "PASTE_HERE",
+  appId: "PASTE_HERE"
+};
+/* ===== END OF CONFIG ===== */
+</script>
+<script>
+const LOW=50, $=i=>document.getElementById(i);
+let db,auth,meds=[],logs=[],tab="Dashboard",filter="All",busy=false,unsub=[],ready=0;
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
+const say=t=>{$("msg").textContent=t;clearTimeout(say.t);say.t=setTimeout(()=>$("msg").textContent="",6000)};
+const day=(d=new Date())=>d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
+const days=m=>{const[y,n]=m.exp.split("-").map(Number),t=new Date();return Math.round((Date.UTC(y,n,0)-Date.UTC(t.getFullYear(),t.getMonth(),t.getDate()))/864e5)};
+const status=m=>{const d=days(m);return d<0?"expired":d<=31?"red":d<=92?"orange":""};
+const label={expired:"Expired",red:"Within 1 month",orange:"Within 3 months","":"OK"};
+const mmyy=e=>e.slice(5)+"/"+e.slice(0,4);
+const act=()=>meds.filter(m=>!m.archived).sort((a,b)=>a.name.localeCompare(b.name)||a.exp.localeCompare(b.exp));
+const F={"All":()=>true,"Expired":m=>days(m)<0,"Expiring in 3 months":m=>days(m)>=0&&days(m)<=92,"Low stock":m=>m.qty<LOW};
+
+/* stock changes: always inside a transaction so qty and history stay together */
+async function change(medId,delta,type,extra={},undoId){
+  const ref=db.collection("medicines").doc(medId),log=db.collection("logs").doc();
+  await db.runTransaction(async t=>{
+    const m=(await t.get(ref)).data();
+    if(undoId){const u=await t.get(db.collection("logs").doc(undoId));if(u.data().undone)throw Error("This sale is already undone.")}
+    const after=m.qty+delta;
+    if(after<0)throw Error("Not enough stock. Available: "+m.qty);
+    t.update(ref,{qty:after});
+    t.set(log,{medId,name:m.name,batch:m.batch||"",type,change:delta,after,date:day(),ts:Date.now(),opd:"",...extra});
+    if(undoId)t.update(db.collection("logs").doc(undoId),{undone:true});
+  });
+}
+async function run(fn,ok){
+  if(busy)return;
+  if(!navigator.onLine){say("No internet. Nothing was saved.");return}
+  busy=true;say("Saving...");
+  try{await fn();say(ok)}catch(e){say("Not saved: "+e.message)}
+  busy=false;
+}
+const num=v=>{const n=Number(v);return Number.isInteger(n)&&n>0?n:0};
+
+const table=(head,rows)=>`<div class="w"><table><thead><tr>${head.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")||`<tr><td colspan="${head.length}">No records</td></tr>`}</tbody></table></div>`;
+const tr=(cells,cls="")=>`<tr class="${cls}">${cells.map(c=>`<td>${c}</td>`).join("")}</tr>`;
+const btn=(a,id,t)=>`<button type="button" data-a="${a}" data-id="${esc(id)}">${t}</button>`;
+
+function medRows(){
+  const q=$("q").value.toLowerCase();
+  $("list").innerHTML=table(["Medicine","Batch","Expiry","Total Qty","Sale / Add stock","Manage"],
+    act().filter(F[filter]).filter(m=>(m.name+" "+m.batch).toLowerCase().includes(q)).map(m=>tr([
+      esc(m.name),esc(m.batch||"-"),mmyy(m.exp)+"<br><small>"+label[status(m)]+"</small>",m.qty+(m.qty<LOW?" (Low)":""),
+      `<input type="number" min="1" inputmode="numeric" placeholder="Qty" aria-label="Quantity"> <input placeholder="OPD no." aria-label="OPD number"> ${btn("sale",m.id,"Sale")} ${btn("add",m.id,"Add")}`,
+      btn("edit",m.id,"Edit")+" "+btn("arch",m.id,"Archive")],status(m))));
+}
+const pages={
+ Dashboard(){return `<div class="r">${Object.keys(F).map(k=>`<button data-a="filter" data-id="${k}" class="${k==filter?"on":""}">${k=="All"?"Total medicines":k}: ${act().filter(F[k]).length}</button>`).join("")}</div>
+  <div class="r"><input id="q" placeholder="Search medicine or batch" style="flex:1"></div><div id="list"></div>`},
+ "Add Medicine"(){return `<form id="mf" class="r"><input type="hidden" id="mid"><input id="mn" placeholder="Medicine name" required><input id="mb" placeholder="Batch no."><label>Expiry <input id="me" type="month" required></label><input id="mq" type="number" min="0" placeholder="Quantity" required><button class="p">Save medicine</button></form>
+  <p>A different batch or expiry of the same medicine should be added as a separate entry.</p>`},
+ "Daily Sales"(d){const l=logs.filter(x=>x.type=="sale"&&x.date==d);
+  return `<p>Total units sold: <b>${l.filter(x=>!x.undone).reduce((s,x)=>s-x.change,0)}</b></p>`+table(["Time","Medicine","Batch","Qty","OPD no.",""],l.map(x=>tr([new Date(x.ts).toLocaleTimeString(),esc(x.name),esc(x.batch||"-"),-x.change,esc(x.opd||"-"),x.undone?"Undone":btn("undo",x.id,"Undo")])))},
+ "Daily Total Stock"(d){const rows=meds.map(m=>{const mine=logs.filter(x=>x.medId==m.id),later=mine.filter(x=>x.date>d).reduce((s,x)=>s+x.change,0),on=mine.filter(x=>x.date==d),close=m.qty-later,net=on.reduce((s,x)=>s+x.change,0),sold=-on.filter(x=>x.type=="sale"||x.type=="undo").reduce((s,x)=>s+x.change,0);
+    return {m,open:close-net,other:net+sold,sold,close,exists:mine.some(x=>x.date<=d)&&(!m.archived||close>0)}}).filter(r=>r.exists).sort((a,b)=>a.m.name.localeCompare(b.m.name));
+  return `<p>Total closing stock: <b>${rows.reduce((s,r)=>s+r.close,0)}</b></p>`+table(["Medicine","Batch","Opening","Added / corrected","Sold","Closing"],rows.map(r=>tr([esc(r.m.name),esc(r.m.batch||"-"),r.open,r.other,r.sold,r.close])))},
+ "Monthly Report"(d){const s={};logs.filter(x=>(x.type=="sale"||x.type=="undo")&&x.date.startsWith(d)).forEach(x=>s[x.name]=(s[x.name]||0)-x.change);
+  return "<h3>Top selling medicines</h3>"+table(["Medicine","Units sold"],Object.entries(s).filter(e=>e[1]).sort((a,b)=>b[1]-a[1]).map(e=>tr([esc(e[0]),e[1]])))+
+  "<h3>Reorder list (current low stock)</h3>"+table(["Medicine","Batch","Qty"],act().filter(F["Low stock"]).map(m=>tr([esc(m.name),esc(m.batch||"-"),m.qty])))},
+ History(){return table(["Date","Medicine","Batch","Type","Change","Stock after"],[...logs].sort((a,b)=>b.ts-a.ts).slice(0,500).map(x=>tr([x.date,esc(x.name),esc(x.batch||"-"),x.type,x.change,x.after])))+"<p>Shows the latest 500 entries. The backup file has all of them.</p>"},
+ Archive(){return table(["Medicine","Batch","Expiry","Qty",""],meds.filter(m=>m.archived).map(m=>tr([esc(m.name),esc(m.batch||"-"),mmyy(m.exp),m.qty,btn("restore",m.id,"Restore")])))},
+ Backup(){return `<div class="r">${btn("bm","","Download stock (CSV)")}${btn("bl","","Download history (CSV)")}</div>`+(meds.length?"":`<p>First time only: import your starting stock file.</p><input type="file" id="imp" accept=".csv">`)}
+};
+let picked={};
+function render(){
+  $("tabs").innerHTML=Object.keys(pages).map(k=>`<button data-a="tab" data-id="${k}" class="${k==tab?"on":""}">${k}</button>`).join("");
+  const dated=["Daily Sales","Daily Total Stock"].includes(tab),month=tab=="Monthly Report";
+  const d=picked[tab]||(month?day().slice(0,7):day());
+  const pdf=["Dashboard","Daily Sales","Daily Total Stock","Monthly Report","History"].includes(tab);
+  $("view").innerHTML=`<div class="r">${dated||month?`<input id="dt" type="${month?"month":"date"}" value="${d}" aria-label="Period">`:""}${pdf?btn("pdf","","Export PDF"):""}</div>`+pages[tab](d);
+  if(tab=="Dashboard"){medRows();$("q").oninput=medRows}
+  if($("dt"))$("dt").onchange=e=>{picked[tab]=e.target.value;render()};
+  if($("mf"))$("mf").onsubmit=saveMed;
+  if($("imp"))$("imp").onchange=importCsv;
+}
+/* keep typed values when live data arrives */
+function refresh(){
+  const keep=[...document.querySelectorAll("#view input:not([type=file])")].some(i=>i.id!="dt"&&i.value);
+  if(!keep)return render();
+  if(tab=="Dashboard"&&![...document.querySelectorAll("#list input")].some(i=>i.value))medRows();
+}
+function saveMed(e){
+  e.preventDefault();
+  const id=$("mid").value,name=$("mn").value.trim(),batch=$("mb").value.trim(),exp=$("me").value,qty=Number($("mq").value);
+  if(!name||!/^\d{4}-\d{2}$/.test(exp)||!Number.isInteger(qty)||qty<0){say("Check name, expiry and quantity.");return}
+  run(async()=>{
+    const ref=id?db.collection("medicines").doc(id):db.collection("medicines").doc(),log=db.collection("logs").doc();
+    await db.runTransaction(async t=>{
+      const old=id?(await t.get(ref)).data():null;
+      t.set(ref,{name,batch,exp,qty,archived:false});
+      t.set(log,{medId:ref.id,name,batch,type:id?"edit":"new",change:qty-(old?old.qty:0),after:qty,date:day(),ts:Date.now(),opd:""});
+    });
+    tab="Dashboard";render();
+  },"Saved");
+}
+let armed="";
+document.addEventListener("click",e=>{
+  const b=e.target.closest("button[data-a]");if(!b)return;
+  const a=b.dataset.a,id=b.dataset.id,m=meds.find(x=>x.id==id);
+  if(a=="tab"){tab=id;render()}
+  if(a=="filter"){filter=id;render()}
+  if(a=="sale"||a=="add"){
+    const cells=b.parentElement.querySelectorAll("input"),n=num(cells[0].value),opd=cells[1].value.trim();
+    if(!n){say("Enter a whole quantity above 0.");return}
+    if(a=="sale"){
+      if(days(m)<0){say("Expired medicine cannot be sold.");return}
+      const first=act().find(x=>x.name.toLowerCase()==m.name.toLowerCase()&&x.id!=id&&x.qty>0&&days(x)>=0&&x.exp<m.exp);
+      if(first&&armed!=id){armed=id;say("Earlier expiry stock exists ("+mmyy(first.exp)+", batch "+(first.batch||"-")+"). Sell that first, or press Sale again.");return}
+    }
+    armed="";
+    run(async()=>{await change(id,a=="sale"?-n:n,a,{opd:a=="sale"?opd:""});cells.forEach(c=>c.value="");const s=$("q")?.value;if(tab=="Dashboard"){render();$("q").value=s;medRows()}},a=="sale"?"Sale saved":"Stock added");
+  }
+  if(a=="undo"){const l=logs.find(x=>x.id==id);run(()=>change(l.medId,-l.change,"undo",{date:l.date},id),"Sale undone")}
+  if(a=="arch"||a=="restore"){
+    if(a=="arch"&&b.textContent!="Confirm?"){b.textContent="Confirm?";return}
+    run(()=>db.collection("medicines").doc(id).update({archived:a=="arch"}),a=="arch"?"Archived":"Restored");
+  }
+  if(a=="edit"){tab="Add Medicine";render();$("mid").value=id;$("mn").value=m.name;$("mb").value=m.batch;$("me").value=m.exp;$("mq").value=m.qty;scrollTo(0,0)}
+  if(a=="pdf")exportPdf();
+  if(a=="bm")csv("stock",["name","batch","exp","qty","archived"],meds);
+  if(a=="bl")csv("history",["date","name","batch","type","change","after","opd","undone"],logs);
+});
+function exportPdf(){
+  const doc=new jspdf.jsPDF(),when=$("dt")?$("dt").value:day();
+  doc.text("NILOTHI PHARMACY",14,14);doc.setFontSize(10);doc.text(tab+(tab=="Dashboard"?" - "+filter:"")+" - "+when,14,21);
+  let y=26;
+  document.querySelectorAll("#view table").forEach(t=>{
+    const cols=tab=="Dashboard"?4:tab=="Daily Sales"?5:99;
+    const cells=r=>[...r.cells].slice(0,cols).map(c=>c.innerText.replace(/\n/g," "));
+    doc.autoTable({startY:y,head:[cells(t.rows[0])],body:[...t.rows].slice(1).map(r=>cells(r))});y=doc.lastAutoTable.finalY+8;
+  });
+  doc.save("Nilothi "+tab+" "+when+".pdf");
+}
+function csv(name,cols,rows){
+  const cell=v=>{let s=String(v??"");if(/^[=+@]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"'};
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([[cols.join(","),...rows.map(r=>cols.map(c=>cell(r[c])).join(","))].join("\n")],{type:"text/csv"}));
+  a.download="nilothi-"+name+"-"+day()+".csv";a.click();
+}
+async function importCsv(e){
+  const text=await e.target.files[0].text();
+  const rows=text.trim().split(/\r?\n/).slice(1).map(l=>(l.match(/("([^"]|"")*"|[^,]*)(,|$)/g)||[]).map(c=>c.replace(/,$/,"").replace(/^"|"$/g,"").replace(/""/g,'"')));
+  if(!rows.length||rows.length>200||rows.some(r=>!r[0]||!/^\d{4}-\d{2}$/.test(r[2])||!/^\d+$/.test(r[3]))){say("File format is wrong. Nothing was imported.");return}
+  run(async()=>{
+    const w=db.batch();
+    rows.forEach(([name,batch,exp,qty,archived],i)=>{
+      const ref=db.collection("medicines").doc("start"+i);
+      w.set(ref,{name,batch,exp,qty:+qty,archived:archived=="true"});
+      w.set(db.collection("logs").doc("start"+i),{medId:ref.id,name,batch,type:"new",change:+qty,after:+qty,date:day(),ts:Date.now(),opd:""});
+    });
+    await w.commit();tab="Dashboard";render();
+  },"Imported "+rows.length+" medicines");
+}
+function start(){
+  if(firebaseConfig.apiKey=="PASTE_HERE"){say("Setup incomplete: paste your Firebase config in index.html.");$("login").onsubmit=e=>e.preventDefault();return}
+  firebase.initializeApp(firebaseConfig);auth=firebase.auth();db=firebase.firestore();
+  $("login").onsubmit=e=>{e.preventDefault();auth.signInWithEmailAndPassword($("uid").value.trim().toLowerCase()+"@nilothi.pharmacy",$("pw").value).then(()=>$("pw").value="").catch(()=>say("Login failed. Check ID, password and internet."))};
+  $("out").onclick=()=>auth.signOut();
+  auth.onAuthStateChanged(u=>{
+    unsub.forEach(f=>f());unsub=[];meds=[];logs=[];ready=0;
+    $("login").hidden=!!u;$("app").hidden=$("out").hidden=!u;$("view").innerHTML="Loading...";
+    if(!u)return;
+    const watch=(c,set)=>{let first=true;unsub.push(db.collection(c).onSnapshot(s=>{set(s.docs.map(d=>({id:d.id,...d.data()})));if(first){first=false;if(++ready==2)render()}else if(ready==2)refresh()},()=>say("Cannot load data. Check the security rules and internet.")))};
+    watch("medicines",x=>meds=x);watch("logs",x=>logs=x);
+  });
+}
+start();
+</script></body></html>
